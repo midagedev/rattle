@@ -65,6 +65,21 @@ def check_remainder(compiler, folder, args):
     print(f'remainder {args[0]} OK', flush=True)
 
 
+def check_extremes(compiler, folder, args):
+    """The operators `min` and `max` of floats, which only a library crate can name."""
+    core = TESTS.parents[2] / 'library/core/src/lib.rt'
+    tests = TESTS / 'extremes'
+    binary = folder / 'extremes'
+    sp.run([compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
+            '--crate-name', 'app', '--output', binary, '--library-crates', 'core,std',
+            f'core={core}', f'std={tests}/std/src/lib.rt,core',
+            f'app={tests}/app/src/main.rt,core,std'], cwd=folder, check=True, timeout=90)
+    run = sp.run([binary], cwd=folder, capture_output=True, timeout=30)
+    if run.returncode != 55:
+        raise SystemExit(f'extremes {args}: check {run.returncode} failed, {run.stderr!r}')
+    print(f'extremes {args[0]} OK', flush=True)
+
+
 def check_sockets(compiler, folder, args):
     """Socket addresses, which have Linux's bytes in a program, with the real library."""
     lib = TESTS.parents[2] / 'library'
@@ -161,6 +176,7 @@ def main():
             check(compiler, Path(temp), 'features', args, 0, b'ALL 7 SUITES PASSED OK!\n')
             check(compiler, Path(temp), 'registers', args, 0, b'')
             check_remainder(compiler, Path(temp), args)
+            check_extremes(compiler, Path(temp), args)
             check_sockets(compiler, Path(temp), args)
             check_thread_stack(compiler, Path(temp), args)
             check_epoll(compiler, Path(temp), args)
