@@ -26,6 +26,8 @@ pub const KIND_SYSCALL: u8 = 7;
 pub const KIND_FOREIGN_ADAPTER: u8 = 8;
 pub const KIND_EXPORT_TRAMPOLINE: u8 = 9;
 pub const KIND_IMPORT_SYM: u8 = 10;
+/// Code that goes to one of several functions, by the table in `X14`. See `dispatch.rt`.
+pub const KIND_DISPATCH: u8 = 11;
 
 /// Built-in runtime routine IDs (used with `KIND_RUNTIME`).
 pub const RT_START: u64 = 1;

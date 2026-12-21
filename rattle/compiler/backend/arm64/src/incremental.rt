@@ -5,7 +5,8 @@
 //!
 //! Exploits two invariants of Rattle's MIR and ARM64 emitter:
 //! 1. `emit::compile_function` is a pure function of `(type_impl_map, PackedFunction,
-//!    canonical generic arguments, foreign_adapter_ids, armv80_atomics, short_branches)`.
+//!    canonical generic arguments and openings, foreign_adapter_ids, armv80_atomics,
+//!    short_branches)`, and of the limits, which stay the same.
 //! 2. `layout::Types` reads only `Declaration::Type` and `Declaration::Impl` from `ItemMap`.
 //!
 //! Across `--incremental` rounds, unchanged crates (`Arc::ptr_eq`) require zero re-indexing,
@@ -13,11 +14,15 @@
 //! pre-fixup ARM64 machine code and encoded data via O(1) dense-ID tables. Any modification
 //! or removal of a `Type`/`Impl` declaration triggers a full clean invalidation, so that layouts
 //! are a fresh build's. The program behaves like a fresh build's, but its bytes can differ.
+//!
+//! What a dispatch leads to depends on the whole program, so its code is written again each round. A
+//! witness keeps its number until such an invalidation, since the cached tables have it.
 
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
-use crate::data::{self, EncodedData, Interner};
+use crate::data::{self, CalleeKey, EncodedData, Interner};
+use crate::dispatch::{self, Dispatch};
 use crate::emit;
 use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
@@ -221,6 +226,8 @@ impl CanonTypes {
 struct CanonCalleeKey {
     id: ItemId,
     args: Vec<u32>,
+    /// As in `CalleeKey`.
+    opened: Vec<(u32, u32)>,
 }
 
 #[derive(Drop)]
@@ -247,7 +254,14 @@ impl CanonCallees {
     }
 
     fn intern(&mut self, id: ItemId, args: Vec<u32>) -> u32 {
-        let key = CanonCalleeKey { id, args };
+        self.intern_body(CanonCalleeKey {
+            id,
+            args,
+            opened: Vec::new(),
+        })
+    }
+
+    fn intern_body(&mut self, key: CanonCalleeKey) -> u32 {
         if let Some(&ccid) = self.map.get(&key) {
             return ccid;
         }
@@ -256,6 +270,79 @@ impl CanonCallees {
         self.map.insert(key, ccid);
         ccid
     }
+}
+
+/// A `Dispatch` that stays the same across rounds.
+#[derive(Clone, PartialEq, Eq, Hash, Drop)]
+enum CanonDispatch {
+    /// With the number of the callee around it.
+    Opening(u32, u32, ItemId),
+}
+
+impl CanonDispatch {
+    fn trait_id(&self) -> ItemId {
+        match self {
+            CanonDispatch::Opening(_, _, trait_id) => *trait_id,
+        }
+    }
+}
+
+/// Persistent dispatches, and the numbers of the witnesses that they tell apart.
+#[derive(Drop)]
+struct CanonDispatches {
+    map: HashMap<CanonDispatch, u32>,
+    items: Vec<CanonDispatch>,
+    /// How many witnesses of each trait have a number.
+    counts: HashMap<ItemId, u32>,
+    /// Each such witness's trait and number.
+    witnesses: HashMap<u32, (ItemId, u32)>,
+}
+
+impl CanonDispatches {
+    fn new() -> Self {
+        CanonDispatches {
+            map: HashMap::new(),
+            items: Vec::new(),
+            counts: HashMap::new(),
+            witnesses: HashMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.items.clear();
+        self.counts.clear();
+        self.witnesses.clear();
+    }
+
+    fn intern(&mut self, dispatch: CanonDispatch) -> u32 {
+        if let Some(&cdid) = self.map.get(&dispatch) {
+            return cdid;
+        }
+        let cdid = self.items.len() as u32;
+        self.items.push(dispatch.clone());
+        self.map.insert(dispatch, cdid);
+        cdid
+    }
+
+    /// Numbers a witness whose table is encoded for the first time.
+    fn number(&mut self, witness: u32, trait_id: ItemId) -> u32 {
+        let count = self.counts.entry(trait_id).or_insert(0);
+        let number = *count;
+        *count = number.wrapping_add(1);
+        self.witnesses.insert(witness, (trait_id, number));
+        number
+    }
+}
+
+/// What a dispatch of this round leads to so far.
+#[derive(Drop)]
+struct RoundDispatch {
+    cdid: u32,
+    /// How many of its trait's witnesses in this round it has.
+    seen: usize,
+    /// By the witnesses' numbers, some of which may be from earlier rounds.
+    targets: Vec<Option<ItemKey>>,
 }
 
 /// Persistent syscall name interner.
@@ -300,6 +387,7 @@ enum CanonTarget {
     Runtime(u64),
     Syscall(u32),
     ForeignAdapter(u64),
+    Dispatch(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -543,6 +631,7 @@ pub struct Arm64Incremental {
     entry_adapters: HashMap<u64, u64>,
     canon_types: CanonTypes,
     canon_callees: CanonCallees,
+    canon_dispatches: CanonDispatches,
     canon_syscalls: CanonSyscalls,
     func_cache: Vec<Option<CachedFunc>>,
     table_cache: Vec<Option<CachedData>>,
@@ -610,6 +699,28 @@ fn ensure_opt_slot<T: Drop>(v: &mut Vec<Option<T>>, idx: usize) {
     }
 }
 
+/// Convert a dispatch's `CodeBuf`, whose functions have the numbers of `CanonCallees`.
+#[partial]
+fn encode_dispatch_buf(buf: &CodeBuf) -> CachedCode {
+    let mut fixups = Vec::with_capacity(buf.fixups.len());
+    for fix in &buf.fixups {
+        fixups.push(CanonFixup {
+            byte_off: (fix.word_idx as u32).wrapping_mul(4),
+            target: if fix.target.kind == KIND_FUNCTION {
+                CanonTarget::Function(fix.target.id as u32)
+            } else {
+                CanonTarget::Runtime(fix.target.id)
+            },
+            kind: fix.kind,
+        });
+    }
+    CachedCode {
+        bytes: words_to_le_bytes(&buf.words),
+        fixups,
+        extra_deps: Vec::new(),
+    }
+}
+
 /// Convert a hand-written runtime `CodeBuf` (which references only `KIND_RUNTIME` and
 /// optionally one function, `function_ccid`) into a `CachedCode`.
 #[partial]
@@ -663,12 +774,45 @@ fn encode_plain_stub(buf: &CodeBuf) -> CachedCode {
 }
 
 #[partial]
+fn canon_args(
+    args: &[Concrete],
+    types: &Types<'_>,
+    canon_types: &mut CanonTypes,
+    c2canon: &mut HashMap<Concrete, u32>,
+) -> Vec<u32> {
+    let mut cargs = Vec::with_capacity(args.len());
+    for &a in args {
+        cargs.push(canon_types.from_concrete(types, a, c2canon));
+    }
+    cargs
+}
+
+#[partial]
+fn canon_callee(
+    callee: &CalleeKey,
+    types: &Types<'_>,
+    canon_types: &mut CanonTypes,
+    c2canon: &mut HashMap<Concrete, u32>,
+) -> CanonCalleeKey {
+    let mut opened = Vec::with_capacity(callee.opened.len());
+    for &(number, witness) in &callee.opened {
+        opened.push((number, canon_types.from_concrete(types, witness, c2canon)));
+    }
+    CanonCalleeKey {
+        id: callee.id,
+        args: canon_args(callee.args.as_slice(), types, canon_types, c2canon),
+        opened,
+    }
+}
+
+#[partial]
 fn translate_item_key(
     key: ItemKey,
     tmp: &Interner,
     types: &Types<'_>,
     canon_types: &mut CanonTypes,
     canon_callees: &mut CanonCallees,
+    canon_dispatches: &mut CanonDispatches,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
 ) -> Result<CanonTarget, String> {
@@ -676,21 +820,13 @@ fn translate_item_key(
         let Some(callee) = tmp.callees.get(key.id as usize) else {
             return Err(String::from("arm64: internal missing callee in tmp interner"));
         };
-        let mut cargs = Vec::with_capacity(callee.args.len());
-        for &a in &callee.args {
-            cargs.push(canon_types.from_concrete(types, a, c2canon));
-        }
-        let ccid = canon_callees.intern(callee.id, cargs);
+        let ccid = canon_callees.intern_body(canon_callee(callee, types, canon_types, c2canon));
         Ok(CanonTarget::Function(ccid))
     } else if key.kind == KIND_DESCRIPTOR {
         let Some(callee) = tmp.callees.get(key.id as usize) else {
             return Err(String::from("arm64: internal missing descriptor callee in tmp interner"));
         };
-        let mut cargs = Vec::with_capacity(callee.args.len());
-        for &a in &callee.args {
-            cargs.push(canon_types.from_concrete(types, a, c2canon));
-        }
-        let ccid = canon_callees.intern(callee.id, cargs);
+        let ccid = canon_callees.intern_body(canon_callee(callee, types, canon_types, c2canon));
         Ok(CanonTarget::Descriptor(ccid))
     } else if key.kind == KIND_TABLE {
         let Some(&concrete) = tmp.tables.get(key.id as usize) else {
@@ -715,6 +851,17 @@ fn translate_item_key(
             return Err(String::from("arm64: internal missing foreign adapter in tmp interner"));
         };
         Ok(CanonTarget::ForeignAdapter(adapter_id.to_bits()))
+    } else if key.kind == KIND_DISPATCH {
+        let Some(found) = tmp.dispatches.get(key.id as usize) else {
+            return Err(String::from("arm64: internal missing dispatch in tmp interner"));
+        };
+        let canon = match found {
+            Dispatch::Opening(callee, number, trait_id) => {
+                let around = canon_callee(callee, types, canon_types, c2canon);
+                CanonDispatch::Opening(canon_callees.intern_body(around), *number, *trait_id)
+            }
+        };
+        Ok(CanonTarget::Dispatch(canon_dispatches.intern(canon)))
     } else {
         Err(format!("arm64: unknown item kind {}", key.kind))
     }
@@ -727,6 +874,7 @@ fn translate_code_buf(
     types: &Types<'_>,
     canon_types: &mut CanonTypes,
     canon_callees: &mut CanonCallees,
+    canon_dispatches: &mut CanonDispatches,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
 ) -> Result<CachedCode, String> {
@@ -742,6 +890,7 @@ fn translate_code_buf(
                 types,
                 canon_types,
                 canon_callees,
+                canon_dispatches,
                 canon_syscalls,
                 c2canon,
             )?;
@@ -765,6 +914,7 @@ fn translate_code_buf(
                 types,
                 canon_types,
                 canon_callees,
+                canon_dispatches,
                 canon_syscalls,
                 c2canon,
             )?;
@@ -790,6 +940,7 @@ fn translate_encoded_data(
     types: &Types<'_>,
     canon_types: &mut CanonTypes,
     canon_callees: &mut CanonCallees,
+    canon_dispatches: &mut CanonDispatches,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
 ) -> Result<CachedData, String> {
@@ -804,6 +955,7 @@ fn translate_encoded_data(
                 types,
                 canon_types,
                 canon_callees,
+                canon_dispatches,
                 canon_syscalls,
                 c2canon,
             )?;
@@ -827,6 +979,7 @@ fn translate_encoded_data(
                 types,
                 canon_types,
                 canon_callees,
+                canon_dispatches,
                 canon_syscalls,
                 c2canon,
             )?;
@@ -899,6 +1052,55 @@ fn same_crossings(a: &[(u64, PackedDeclaration)], b: &[(u64, PackedDeclaration)]
     true
 }
 
+/// As in `lib.rt`, for this round's witnesses.
+#[partial]
+fn extend_dispatches(
+    canon_callees: &mut CanonCallees,
+    canon_dispatches: &CanonDispatches,
+    witnesses: &HashMap<ItemId, Vec<u32>>,
+    dispatches: &mut Vec<RoundDispatch>,
+    work: &mut Worklist,
+) -> Result<bool, String> {
+    let mut has_grown = false;
+    for it in dispatches {
+        let Some(found) = canon_dispatches.items.get(it.cdid as usize).cloned() else {
+            continue;
+        };
+        let Some(all) = witnesses.get(&found.trait_id()) else {
+            continue;
+        };
+        while let Some(&witness) = all.get(it.seen) {
+            has_grown = true;
+            it.seen = it.seen.wrapping_add(1);
+            let target = match &found {
+                CanonDispatch::Opening(around, number, _) => {
+                    let Some(mut callee) = canon_callees.items.get(*around as usize).cloned() else {
+                        return Err(String::from("arm64: missing callee around an opening"));
+                    };
+                    callee.opened.push((*number, witness));
+                    canon_callees.intern_body(callee)
+                }
+            };
+            let number = match canon_dispatches.witnesses.get(&witness) {
+                Some(&(_, number)) => number as usize,
+                None => 0,
+            };
+            while it.targets.len() <= number {
+                it.targets.push(None);
+            }
+            if let Some(slot) = it.targets.get_mut(number) {
+                *slot = Some(ItemKey {
+                    kind: KIND_FUNCTION,
+                    id: target as u64,
+                    extra: 0,
+                });
+                work.enqueue(CanonTarget::Function(target));
+            }
+        }
+    }
+    Ok(has_grown)
+}
+
 impl Arm64Incremental {
     pub fn new(os: Arm64Os, cpu: Arm64Cpu, limits: CompilationConfig) -> Self {
         Arm64Incremental {
@@ -918,6 +1120,7 @@ impl Arm64Incremental {
             entry_adapters: HashMap::new(),
             canon_types: CanonTypes::new(),
             canon_callees: CanonCallees::new(),
+            canon_dispatches: CanonDispatches::new(),
             canon_syscalls: CanonSyscalls::new(),
             func_cache: Vec::new(),
             table_cache: Vec::new(),
@@ -931,6 +1134,7 @@ impl Arm64Incremental {
     fn clear_structural_caches(&mut self) {
         self.canon_types.clear();
         self.canon_callees.clear();
+        self.canon_dispatches.clear();
         self.func_cache.clear();
         self.table_cache.clear();
         self.static_cache.clear();
@@ -1388,11 +1592,29 @@ impl Arm64Incremental {
         };
 
         // 4. BFS reachability & cached emission loop
+        // This round's witnesses, by their traits, and what waits for all of them.
+        let mut witnesses: HashMap<ItemId, Vec<u32>> = HashMap::new();
+        let mut dispatches: Vec<RoundDispatch> = Vec::new();
+        let mut nesting = emit::Nesting::new(self.limits.max_type_depth());
+
         let mut wi: usize = 0;
-        while wi < work.queue.len() {
+        loop {
+            if wi >= work.queue.len() {
+                let has_grown = extend_dispatches(
+                    &mut self.canon_callees,
+                    &self.canon_dispatches,
+                    &witnesses,
+                    &mut dispatches,
+                    &mut work,
+                )?;
+                if !has_grown {
+                    break;
+                }
+            }
             let Some(target) = work.queue.get(wi).copied() else {
-                break;
+                continue;
             };
+            dispatch::check_count(work.queue.len())?;
             wi = wi.wrapping_add(1);
 
             match target {
@@ -1428,12 +1650,27 @@ impl Arm64Incremental {
                                 &mut c_to_canon,
                             )?);
                         }
+                        let mut opened = Vec::with_capacity(callee_key.opened.len());
+                        for &(number, witness) in &callee_key.opened {
+                            opened.push((number, self.canon_types.to_concrete(
+                                witness,
+                                &mut types,
+                                &mut canon_to_c,
+                                &mut c_to_canon,
+                            )?));
+                        }
+                        let callee = CalleeKey {
+                            id: callee_key.id,
+                            args: concrete_args,
+                            opened,
+                        };
                         let func = entry.pf.get();
                         let mut tmp = Interner::new();
                         let buf = emit::compile_function(
                             &mut types,
                             &func,
-                            &concrete_args,
+                            &callee,
+                            &mut nesting,
                             &mut tmp,
                             &self.foreign_adapter_ids,
                             armv80_atomics,
@@ -1446,6 +1683,7 @@ impl Arm64Incremental {
                             &types,
                             &mut self.canon_types,
                             &mut self.canon_callees,
+                            &mut self.canon_dispatches,
                             &mut self.canon_syscalls,
                             &mut c_to_canon,
                         )?;
@@ -1492,7 +1730,11 @@ impl Arm64Incremental {
                             &mut c_to_canon,
                         )?;
                         let mut tmp = Interner::new();
-                        let enc = data::encode_table(&mut types, concrete, &mut tmp)?;
+                        let number = match data::trait_of(&types, concrete) {
+                            Some(trait_id) => self.canon_dispatches.number(ctid, trait_id) as u64,
+                            None => 0,
+                        };
+                        let enc = data::encode_table(&mut types, concrete, number, &mut tmp)?;
                         let cdata = translate_encoded_data(
                             enc,
                             false,
@@ -1500,12 +1742,16 @@ impl Arm64Incremental {
                             &types,
                             &mut self.canon_types,
                             &mut self.canon_callees,
+                            &mut self.canon_dispatches,
                             &mut self.canon_syscalls,
                             &mut c_to_canon,
                         )?;
                         if let Some(slot) = self.table_cache.get_mut(ctid as usize) {
                             *slot = Some(cdata);
                         }
+                    }
+                    if let Some(&(trait_id, _)) = self.canon_dispatches.witnesses.get(&ctid) {
+                        witnesses.entry(trait_id).or_insert_with(Vec::new).push(ctid);
                     }
                     if let Some(Some(cdata)) = self.table_cache.get(ctid as usize) {
                         let mut ri: usize = 0;
@@ -1535,6 +1781,13 @@ impl Arm64Incremental {
                         }
                     }
                 }
+                CanonTarget::Dispatch(cdid) => {
+                    dispatches.push(RoundDispatch {
+                        cdid,
+                        seen: 0,
+                        targets: Vec::new(),
+                    });
+                }
                 CanonTarget::Static(sid_bits) => {
                     let Some(entry) = self.statics.get(&sid_bits) else {
                         return Err(format!("arm64: missing static declaration id={sid_bits}"));
@@ -1560,6 +1813,7 @@ impl Arm64Incremental {
                                 &types,
                                 &mut self.canon_types,
                                 &mut self.canon_callees,
+                                &mut self.canon_dispatches,
                                 &mut self.canon_syscalls,
                                 &mut c_to_canon,
                             )?;
@@ -1860,6 +2114,15 @@ impl Arm64Incremental {
                     code_items.push((target, CodeSource::CachedAdapter(adapter_bits, got_slot)));
                 }
             }
+        }
+
+        for it in &dispatches {
+            let buf = dispatch::emit_dispatch(it.targets.as_slice(), short_branches, false);
+            code_items.push((
+                CanonTarget::Dispatch(it.cdid),
+                CodeSource::Ephemeral(ephemeral_code.len()),
+            ));
+            ephemeral_code.push(encode_dispatch_buf(&buf));
         }
 
         // Upgrade Linux `_start` and `spawn` for dynamic-PIE when foreign imports or `--image` are present.

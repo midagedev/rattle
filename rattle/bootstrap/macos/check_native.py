@@ -134,6 +134,23 @@ def check_casts(compiler, folder, args):
         print(f'casts {source} {args[0]} OK', flush=True)
 
 
+def check_trait_objects(compiler, folder, args):
+    """Upcasts and `Box<Self>` methods of trait objects, with the real library."""
+    lib = TESTS.parents[2] / 'library'
+    crates = {'core': '', 'os': ',core', 'global': ',core', 'access': ',core,os',
+              'alloc': ',core,global', 'heap': ',core,os,access,alloc',
+              'std': ',core,os,access,heap,global,alloc'}
+    binary = folder / 'trait_objects'
+    sp.run([compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
+            '--crate-name', 'app', '--output', binary, '--library-crates', ','.join(crates),
+            *(f'{name}={lib}/{name}/src/lib.rt{uses}' for name, uses in crates.items()),
+            f'app={TESTS}/trait_objects/src/main.rt,core,os,std'], cwd=folder, check=True, timeout=90)
+    run = sp.run([binary], cwd=folder, capture_output=True, timeout=30)
+    if run.returncode != 42:
+        raise SystemExit(f'trait_objects {args}: check {run.returncode} failed, {run.stderr!r}')
+    print(f'trait_objects {args[0]} OK', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler', type=Path)
@@ -148,6 +165,7 @@ def main():
             check_thread_stack(compiler, Path(temp), args)
             check_epoll(compiler, Path(temp), args)
             check_casts(compiler, Path(temp), args)
+            check_trait_objects(compiler, Path(temp), args)
 
 
 if __name__ == '__main__':

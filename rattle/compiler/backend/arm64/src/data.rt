@@ -4,6 +4,7 @@
 //! Statics, descriptors, vtables (dyn tables), thread locals, interning, and pointer relocations.
 
 use crate::buf::*;
+use crate::dispatch::Dispatch;
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
 use mir::{Constant, Declaration, Generics, Static, Ty};
@@ -29,12 +30,20 @@ pub struct EncodedData {
     pub relocs: Vec<PtrReloc>,
 }
 
-/// Monomorphized callee key (`ItemId` + concrete generic arguments).
+/// What is compiled at once: a function with its generic arguments, or the body of a `WithWitness`
+/// in one.
 #[derive(Clone, PartialEq, Eq, Hash, Drop)]
 pub struct CalleeKey {
     pub id: ItemId,
     pub args: Vec<Concrete>,
+    /// The openings around the body, from the outermost, each with its number among those of the
+    /// body around it and the witness that it found. Empty for a whole function.
+    pub opened: Vec<(u32, Concrete)>,
 }
+
+/// Bytes of a table before the address that a `dyn` holds. They have the witness's number among
+/// its trait's, for `dispatch.rt`.
+pub const TABLE_HEAD: u64 = 8;
 
 /// Interns monomorphized callees, tables, syscalls, and foreign adapters into compact numeric IDs
 /// and tracks the BFS worklist of items to emit.
@@ -48,6 +57,8 @@ pub struct Interner {
     pub syscalls: Vec<String>,
     foreign_map: HashMap<u64, u64>,
     pub foreign_adapters: Vec<ItemId>,
+    dispatch_map: HashMap<Dispatch, u64>,
+    pub dispatches: Vec<Dispatch>,
     pub worklist: Vec<ItemKey>,
     queued: HashMap<ItemKey, bool>,
 }
@@ -63,6 +74,8 @@ impl Interner {
             syscalls: Vec::new(),
             foreign_map: HashMap::new(),
             foreign_adapters: Vec::new(),
+            dispatch_map: HashMap::new(),
+            dispatches: Vec::new(),
             worklist: Vec::new(),
             queued: HashMap::new(),
         }
@@ -76,7 +89,14 @@ impl Interner {
     }
 
     pub fn intern_callee(&mut self, id: ItemId, args: Vec<Concrete>) -> u64 {
-        let key = CalleeKey { id, args };
+        self.intern_body(CalleeKey {
+            id,
+            args,
+            opened: Vec::new(),
+        })
+    }
+
+    pub fn intern_body(&mut self, key: CalleeKey) -> u64 {
         if let Some(&cid) = self.callee_map.get(&key) {
             self.enqueue(ItemKey {
                 kind: KIND_FUNCTION,
@@ -124,6 +144,25 @@ impl Interner {
             extra: 0,
         });
         tid
+    }
+
+    pub fn intern_dispatch(&mut self, dispatch: Dispatch) -> ItemKey {
+        let id = match self.dispatch_map.get(&dispatch) {
+            Some(&id) => id,
+            None => {
+                let id = self.dispatches.len() as u64;
+                self.dispatches.push(dispatch.clone());
+                self.dispatch_map.insert(dispatch, id);
+                id
+            }
+        };
+        let key = ItemKey {
+            kind: KIND_DISPATCH,
+            id,
+            extra: 0,
+        };
+        self.enqueue(key);
+        key
     }
 
     pub fn intern_syscall(&mut self, name: &str) -> u64 {
@@ -273,7 +312,7 @@ pub fn encode_constant(
                     id: tid,
                     extra: 0,
                 },
-                addend: 0,
+                addend: TABLE_HEAD,
             });
             Ok(())
         }
@@ -446,11 +485,25 @@ pub fn encode_descriptor(callee_id: u64) -> EncodedData {
     }
 }
 
+/// The trait of a witness that has a table.
+pub fn trait_of(types: &Types<'_>, target: Concrete) -> Option<ItemId> {
+    let View::Witness(impl_id) = types.view(target) else {
+        return None;
+    };
+    match types.declaration(impl_id) {
+        Some(Declaration::Impl(imp)) => Some(imp.trait_id),
+        _ => None,
+    }
+}
+
 /// Encode a `Table` item for a concrete `Concrete` (either a `Witness(impl_id)` vtable or a type `[size, align]`).
+///
+/// `number` is a witness's among those of its trait.
 #[partial]
 pub fn encode_table(
     types: &mut Types<'_>,
     target: Concrete,
+    number: u64,
     interner: &mut Interner,
 ) -> Result<EncodedData, String> {
     if let View::Witness(impl_id) = types.view(target) {
@@ -459,11 +512,12 @@ pub fn encode_table(
             let mcount = imp.methods.len();
             let pcount = imp.parts.len();
             let rows = mcount.max(pcount).wrapping_add(1);
-            let mut bytes = vec![0u8; rows.wrapping_mul(16)];
+            let mut bytes = vec![0u8; rows.wrapping_mul(16).wrapping_add(TABLE_HEAD as usize)];
+            write_le(&mut bytes, 0, 8, number as u128);
             let mut relocs = Vec::new();
             let mut i: usize = 0;
             while i < rows {
-                let row_off = (i as u64).wrapping_mul(16);
+                let row_off = (i as u64).wrapping_mul(16).wrapping_add(TABLE_HEAD);
                 if i < mcount {
                     if let Ok((fn_id, fn_args)) = types.method(target, trait_id, i as u32) {
                         let cid = interner.intern_descriptor(fn_id, fn_args);
@@ -488,7 +542,7 @@ pub fn encode_table(
                                 id: tid,
                                 extra: 0,
                             },
-                            addend: 0,
+                            addend: TABLE_HEAD,
                         });
                     }
                 }
@@ -503,10 +557,10 @@ pub fn encode_table(
         }
     }
 
-    let mut bytes = vec![0u8; 16];
+    let mut bytes = vec![0u8; 24];
     if let Ok(layout) = types.layout(target) {
-        write_le(&mut bytes, 0, 8, layout.size() as u128);
-        write_le(&mut bytes, 8, 8, layout.align() as u128);
+        write_le(&mut bytes, 8, 8, layout.size() as u128);
+        write_le(&mut bytes, 16, 8, layout.align() as u128);
     }
     Ok(EncodedData {
         bytes,

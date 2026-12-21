@@ -15,6 +15,7 @@ mod arm64;
 mod buf;
 mod darwin;
 mod data;
+mod dispatch;
 mod emit;
 mod incremental;
 mod linux_ar;
@@ -82,7 +83,7 @@ use base::{ItemId, Name};
 use codegen::Unit;
 pub use foreign::Crossing;
 use foreign::Role;
-use layout::{ItemMap, Types};
+use layout::{Concrete, ItemMap, Types};
 use limits::CompilationConfig;
 use mir::{Constant, Declaration, Generics, PackedDeclaration, PackedFunction, Static};
 use std::collections::{HashMap, HashSet};
@@ -380,6 +381,34 @@ fn enqueue_runtime_from_relocs(interner: &mut Interner, enc: &EncodedData) {
         }
         i = i.wrapping_add(1);
     }
+}
+
+/// Leads each dispatch to the witnesses that were found since the last time. Says whether there were
+/// any, in which case the code for them comes next.
+#[partial]
+fn extend_dispatches(
+    interner: &mut Interner,
+    witnesses: &HashMap<ItemId, Vec<Concrete>>,
+    dispatches: &mut Vec<(ItemKey, Vec<Option<ItemKey>>)>,
+) -> bool {
+    let mut has_grown = false;
+    for (key, targets) in dispatches {
+        let Some(dispatch) = interner.dispatches.get(key.id as usize).cloned() else {
+            continue;
+        };
+        let Some(all) = witnesses.get(&dispatch.trait_id()) else {
+            continue;
+        };
+        while let Some(&witness) = all.get(targets.len()) {
+            has_grown = true;
+            targets.push(Some(ItemKey {
+                kind: KIND_FUNCTION,
+                id: interner.intern_body(dispatch.target(witness)),
+                extra: 0,
+            }));
+        }
+    }
+    has_grown
 }
 
 #[partial]
@@ -763,11 +792,22 @@ fn emit_program(
     let mut linux_spawn_idx: Option<usize> = None;
     let mut lib_init_idx: Option<usize> = None;
 
+    // The witnesses that have tables, by their traits, and what waits for all of them.
+    let mut witnesses: HashMap<ItemId, Vec<Concrete>> = HashMap::new();
+    let mut dispatches: Vec<(ItemKey, Vec<Option<ItemKey>>)> = Vec::new();
+    let mut nesting = emit::Nesting::new(limits.max_type_depth());
+
     let mut wi: usize = 0;
-    while wi < interner.worklist.len() {
-        let Some(key) = interner.worklist.get(wi).copied() else {
+    loop {
+        if wi >= interner.worklist.len()
+            && !extend_dispatches(&mut interner, &witnesses, &mut dispatches)
+        {
             break;
+        }
+        let Some(key) = interner.worklist.get(wi).copied() else {
+            continue;
         };
+        dispatch::check_count(interner.worklist.len())?;
         wi = wi.wrapping_add(1);
 
         if key.kind == KIND_FUNCTION {
@@ -793,7 +833,8 @@ fn emit_program(
             let buf = emit::compile_function(
                 &mut types,
                 &func,
-                &callee.args,
+                &callee,
+                &mut nesting,
                 &mut interner,
                 &foreign_adapter_ids,
                 armv80_atomics,
@@ -833,7 +874,15 @@ fn emit_program(
             let Some(&target) = interner.tables.get(key.id as usize) else {
                 return Err(String::from("arm64: internal missing table in interner"));
             };
-            let enc = data::encode_table(&mut types, target, &mut interner)?;
+            let number = match data::trait_of(&types, target) {
+                Some(trait_id) => {
+                    let all = witnesses.entry(trait_id).or_insert_with(Vec::new);
+                    all.push(target);
+                    all.len().wrapping_sub(1) as u64
+                }
+                None => 0,
+            };
+            let enc = data::encode_table(&mut types, target, number, &mut interner)?;
             if is_library {
                 enqueue_runtime_from_relocs(&mut interner, &enc);
             }
@@ -842,6 +891,8 @@ fn emit_program(
             } else {
                 data_items.push((key, enc));
             }
+        } else if key.kind == KIND_DISPATCH {
+            dispatches.push((key, Vec::new()));
         } else if key.kind == KIND_STATIC {
             let Some(&pd) = statics.get(&key.id) else {
                 return Err(format!("arm64: missing static declaration id={}", key.id));
@@ -1095,6 +1146,11 @@ fn emit_program(
             )?;
             code_items.push((key, buf));
         }
+    }
+
+    for (key, targets) in &dispatches {
+        let buf = dispatch::emit_dispatch(targets.as_slice(), short_branches, relocatable);
+        code_items.push((*key, buf));
     }
 
     // Upgrade Linux `_start` and `spawn` to hosted libc (`__libc_start_main`/`__libc_init` + `pthread_create`)

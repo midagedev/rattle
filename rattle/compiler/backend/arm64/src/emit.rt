@@ -5,17 +5,18 @@
 
 use crate::arm64::*;
 use crate::buf::*;
-use crate::data::Interner;
+use crate::data::{CalleeKey, Interner, TABLE_HEAD};
+use crate::dispatch::Dispatch;
 use crate::ops::*;
 use crate::runtime::{is_word_type, rt_key};
 use base::ItemId;
-use layout::{Concrete, Environment, Types, View};
+use layout::{Concrete, Environment, Error, Types, View};
 use mir::{
     AbortKind, Arm, BinaryOp, Body, BulkOp, Declaration, Entry, Format, Function, FunctionRef,
-    GenericArg, ImplConstant, IntTy, Intrinsic, List, Local, Mask, Operand, Place, Projection,
-    Rvalue, Statement, Ty, UnaryOp, VectorOp,
+    GenericArg, Generics, ImplConstant, IntTy, Intrinsic, List, Local, Mask, Operand, Place,
+    Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Stack slot info for a local variable or parameter.
 #[derive(Clone, Copy)]
@@ -119,6 +120,238 @@ fn measure_body(
     }
 }
 
+/// The body of a `WithWitness`, and what is around it.
+#[derive(Drop)]
+struct Opening<'m> {
+    terms: List<'m, Term<'m>>,
+    variables: List<'m, Ty>,
+    body: Body<'m>,
+    /// As `cur_depth` is there.
+    depth: u64,
+    /// The enclosing blocks and loops.
+    levels: usize,
+}
+
+/// Finds an opening by its number. It counts them in the order in which `emit_body` emits them, and
+/// doesn't look inside any.
+#[partial]
+fn find_opening<'m>(
+    types: &mut Types<'_>,
+    env: &Environment,
+    body: &Body<'m>,
+    depth: u64,
+    levels: usize,
+    left: &mut u32,
+) -> Option<Opening<'m>> {
+    for stmt in body.clone() {
+        let found = match stmt {
+            Statement::WithWitness(_, _, terms, variables, inner) => {
+                if *left == 0 {
+                    return Some(Opening {
+                        terms,
+                        variables,
+                        body: inner,
+                        depth,
+                        levels,
+                    });
+                }
+                *left = left.wrapping_sub(1);
+                None
+            }
+            Statement::WithStorage(_, ty, inner) => {
+                let (next_depth, _) = storage_depth(types, env, ty, depth);
+                find_opening(types, env, &inner, next_depth, levels, left)
+            }
+            Statement::Cond(_, t, f) => match find_opening(types, env, &t, depth, levels, left) {
+                None => find_opening(types, env, &f, depth, levels, left),
+                found => found,
+            },
+            Statement::Switch(_, arms, otherwise) => {
+                let mut found = find_opening(types, env, &otherwise, depth, levels, left);
+                for arm in arms.clone() {
+                    if found.is_none() {
+                        found = find_opening(types, env, &arm.body, depth, levels, left);
+                    }
+                }
+                found
+            }
+            Statement::Block(inner) | Statement::Loop(inner) => {
+                find_opening(types, env, &inner, depth, levels.wrapping_add(1), left)
+            }
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Adds the blocks and loops around a body that it exits to, as `Exit` counts them at its start.
+#[partial]
+fn exits_of(body: &Body<'_>, levels: u32, out: &mut Vec<u32>) {
+    for stmt in body.clone() {
+        match stmt {
+            Statement::Exit(depth) => {
+                if depth >= levels {
+                    let outer = depth.wrapping_sub(levels);
+                    if !out.contains(&outer) {
+                        out.push(outer);
+                    }
+                }
+            }
+            Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+                exits_of(&inner, levels, out)
+            }
+            Statement::Cond(_, t, f) => {
+                exits_of(&t, levels, out);
+                exits_of(&f, levels, out);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms.clone() {
+                    exits_of(&arm.body, levels, out);
+                }
+                exits_of(&otherwise, levels, out);
+            }
+            Statement::Block(inner) | Statement::Loop(inner) => {
+                exits_of(&inner, levels.wrapping_add(1), out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The terms inside an opening: those around it, the witness, and its own.
+#[partial]
+fn open_environment(
+    types: &mut Types<'_>,
+    env: &Environment,
+    witness: Concrete,
+    terms: &List<'_, Term<'_>>,
+) -> Result<Environment, String> {
+    let mut values = Vec::with_capacity((env.len() as usize).wrapping_add(1));
+    let mut i: u32 = 0;
+    while i < env.len() {
+        // A term with no value is never used.
+        values.push(env.lookup(i).unwrap_or(Concrete::scalar(Ty::Unit)));
+        i = i.wrapping_add(1);
+    }
+    values.push(witness);
+    let generics = Generics {
+        parameter_count: values.len() as u32,
+        terms: terms.clone(),
+    };
+    types
+        .instantiate(&generics, &values)
+        .map_err(|_| String::from("arm64: opening instantiate failed"))
+}
+
+/// Tells how deeply types and witnesses nest in each other.
+///
+/// Code for every type that a program may make can have no end: a function that opens a `dyn T` and
+/// puts what it finds into another one makes a deeper type each time. Such code stops at the depth
+/// where x86-64's tables do, and overflows there.
+#[derive(Drop)]
+pub struct Nesting {
+    limit: u32,
+    known: HashMap<Concrete, u32>,
+}
+
+impl Nesting {
+    pub fn new(max_type_depth: u32) -> Self {
+        Nesting {
+            limit: max_type_depth.saturating_mul(2),
+            known: HashMap::new(),
+        }
+    }
+
+    #[partial]
+    fn of(&mut self, types: &Types<'_>, ty: Concrete) -> u32 {
+        if let Some(&depth) = self.known.get(&ty) {
+            return depth;
+        }
+        let depth = match types.view(ty) {
+            View::Scalar(_) | View::Const(_) => 0,
+            View::Array(inner, _) | View::Simd(inner, _) | View::MaybeUninit(inner) => {
+                self.of(types, inner).wrapping_add(1)
+            }
+            View::Instance(_) | View::Witness(_) => {
+                let mut deepest = 0;
+                for part in types.arguments_of(ty) {
+                    deepest = deepest.max(self.of(types, part));
+                }
+                deepest.wrapping_add(1)
+            }
+        };
+        self.known.insert(ty, depth);
+        depth
+    }
+
+    #[partial]
+    fn is_too_deep(&mut self, types: &Types<'_>, callee: &CalleeKey) -> bool {
+        for &arg in &callee.args {
+            if self.of(types, arg) > self.limit {
+                return true;
+            }
+        }
+        for &(_, witness) in &callee.opened {
+            if self.of(types, witness) > self.limit {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether such an error means that no run gets there, or only one that overflows.
+///
+/// A type may be past the compiler's limits. Or its witness may be of another trait: the tables of
+/// `Box<dyn A>` and `Box<dyn B>` are bundles of one trait, so an opening of the first is also compiled
+/// for the witnesses of the second, which it never meets.
+fn is_excused(error: Error) -> bool {
+    !matches!(error, Error::Missing(_))
+}
+
+#[partial]
+fn has_excused_term(types: &mut Types<'_>, env: &Environment) -> bool {
+    let mut i: u32 = 0;
+    while i < env.len() {
+        let error = match env.lookup(i) {
+            Ok(value) => match types.view(value) {
+                View::Witness(_) | View::Const(_) => None,
+                _ => types.layout(value).err(),
+            },
+            Err(error) => Some(error),
+        };
+        if matches!(error, Some(error) if is_excused(error)) {
+            return true;
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
+/// Whether a function or an opening that didn't compile is one that no run finishes.
+#[partial]
+fn is_never_finished(types: &mut Types<'_>, func: &Function<'_>, callee: &CalleeKey) -> bool {
+    let Ok(mut env) = types.instantiate(&func.generics, &callee.args) else {
+        return false;
+    };
+    let mut body = func.body.clone();
+    for &(number, witness) in &callee.opened {
+        let mut left = number;
+        let Some(opening) = find_opening(types, &env, &body, 0, 0, &mut left) else {
+            return false;
+        };
+        let Ok(inside) = open_environment(types, &env, witness, &opening.terms) else {
+            return false;
+        };
+        env = inside;
+        body = opening.body;
+    }
+    has_excused_term(types, &env)
+}
+
 /// Compiler state for one monomorphized function body.
 #[derive(Drop)]
 struct FnCtx<'a, 'b> {
@@ -126,6 +359,9 @@ struct FnCtx<'a, 'b> {
     env: Environment,
     interner: &'a mut Interner,
     foreign_adapters: &'a HashSet<u64>,
+    /// What is being compiled, and how many openings it has had so far.
+    callee: &'a CalleeKey,
+    next_opening: u32,
     homes: Vec<Home>,
     result_ty: Concrete,
     result_size: u64,
@@ -153,7 +389,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     id: tid,
                     extra: 0,
                 };
-                self.b.load_item_addr(rd, key, 0);
+                self.b.load_item_addr(rd, key, TABLE_HEAD);
                 Ok(())
             }
             GenericArg::FromTable(tab_op) => {
@@ -451,6 +687,22 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// The types that a call or a function pointer names. MIR takes none of them from a table.
+    fn known_args(&self, args: &List<'_, GenericArg>) -> Result<Vec<Concrete>, String> {
+        let mut found = Vec::new();
+        for arg in args.clone() {
+            let GenericArg::Known(idx) = arg else {
+                return Err(String::from("arm64: dynamic generic argument"));
+            };
+            let c = self
+                .env
+                .lookup(idx)
+                .map_err(|_| String::from("arm64: generic argument lookup failed"))?;
+            found.push(c);
+        }
+        Ok(found)
+    }
+
     /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
     #[partial]
     fn resolve_callee(&mut self, fref: &FunctionRef<'_>) -> Result<Option<ItemKey>, String> {
@@ -466,21 +718,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                     return Ok(Some(key));
                 }
-                let mut concrete_args = Vec::new();
-                for ga in gargs.clone() {
-                    match ga {
-                        GenericArg::Known(idx) => {
-                            let c = self
-                                .env
-                                .lookup(idx)
-                                .map_err(|_| String::from("arm64: callee generic arg failed"))?;
-                            concrete_args.push(c);
-                        }
-                        _ => {
-                            return Err(String::from("arm64: dynamic generic arg in direct call"));
-                        }
-                    }
-                }
+                let concrete_args = self.known_args(gargs)?;
                 let cid = self.interner.intern_callee(*id, concrete_args);
                 let key = ItemKey {
                     kind: KIND_FUNCTION,
@@ -496,19 +734,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             .env
                             .lookup(widx)
                             .map_err(|_| String::from("arm64: method witness lookup failed"))?;
-                        let (fn_id, mut fn_args) = self
-                            .types
-                            .method(witness, *trait_id, *method_idx)
-                            .map_err(|_| String::from("arm64: types.method failed"))?;
-                        for ea in extra_args.clone() {
-                            if let GenericArg::Known(idx) = ea {
-                                let c = self
-                                    .env
-                                    .lookup(idx)
-                                    .map_err(|_| String::from("arm64: method extra arg failed"))?;
-                                fn_args.push(c);
-                            }
-                        }
+                        let (fn_id, mut fn_args) =
+                            match self.types.method(witness, *trait_id, *method_idx) {
+                                Ok(found) => found,
+                                Err(error) if is_excused(error) => {
+                                    return Ok(Some(rt_key(RT_OVERFLOW)));
+                                }
+                                Err(_) => return Err(String::from("arm64: types.method failed")),
+                            };
+                        fn_args.extend_from_slice(&self.known_args(extra_args)?);
                         let cid = self.interner.intern_callee(fn_id, fn_args);
                         let key = ItemKey {
                             kind: KIND_FUNCTION,
@@ -554,16 +788,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     fn eval_function_pointer(&mut self, fref: &FunctionRef<'_>) -> Result<(), String> {
         match fref {
             FunctionRef::Function(id, gargs) => {
-                let mut concrete_args = Vec::new();
-                for ga in gargs.clone() {
-                    if let GenericArg::Known(idx) = ga {
-                        let c = self
-                            .env
-                            .lookup(idx)
-                            .map_err(|_| String::from("arm64: fnptr generic arg failed"))?;
-                        concrete_args.push(c);
-                    }
-                }
+                let concrete_args = self.known_args(gargs)?;
                 let cid = self.interner.intern_descriptor(*id, concrete_args);
                 let key = ItemKey {
                     kind: KIND_DESCRIPTOR,
@@ -580,19 +805,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             .env
                             .lookup(widx)
                             .map_err(|_| String::from("arm64: fnptr witness lookup failed"))?;
-                        let (fn_id, mut fn_args) = self
-                            .types
-                            .method(witness, *trait_id, *method_idx)
-                            .map_err(|_| String::from("arm64: fnptr types.method failed"))?;
-                        for ea in extra_args.clone() {
-                            if let GenericArg::Known(idx) = ea {
-                                let c = self
-                                    .env
-                                    .lookup(idx)
-                                    .map_err(|_| String::from("arm64: fnptr extra arg failed"))?;
-                                fn_args.push(c);
-                            }
-                        }
+                        let (fn_id, mut fn_args) =
+                            match self.types.method(witness, *trait_id, *method_idx) {
+                                Ok(found) => found,
+                                Err(error) if is_excused(error) => {
+                                    self.b.jump_item(rt_key(RT_OVERFLOW));
+                                    return Ok(());
+                                }
+                                Err(_) => {
+                                    return Err(String::from("arm64: fnptr types.method failed"));
+                                }
+                            };
+                        fn_args.extend_from_slice(&self.known_args(extra_args)?);
                         let cid = self.interner.intern_descriptor(fn_id, fn_args);
                         let key = ItemKey {
                             kind: KIND_DESCRIPTOR,
@@ -1064,7 +1288,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     id: tid,
                     extra: 0,
                 };
-                self.b.load_item_addr(X0, key, 0);
+                self.b.load_item_addr(X0, key, TABLE_HEAD);
                 self.store_word(to, X0);
             }
             Rvalue::StaticPointer(id) => {
@@ -2211,8 +2435,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let next_depth = self.emit_storage(ptr_local, ty, cur_depth)?;
                     self.emit_body(&inner, next_depth)?;
                 }
-                Statement::WithWitness(..) => {
-                    self.b.jump_item(rt_key(RT_OVERFLOW));
+                Statement::WithWitness(table, trait_id, _, _, inner) => {
+                    self.emit_opening(table, trait_id, &inner);
                 }
                 Statement::Cond(test, t_body, f_body) => {
                     self.emit_cond(test, &t_body, &f_body, cur_depth)?;
@@ -2257,6 +2481,33 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         self.store_word(ptr_local, X9);
         Ok(next_depth)
+    }
+
+    #[partial]
+    fn emit_opening(&mut self, table: Operand, trait_id: ItemId, inner: &Body<'_>) {
+        // The body is compiled apart for each witness. It keeps this frame's FP, returns
+        // for the function by itself, and otherwise says in X0 how it ended.
+        let number = self.next_opening;
+        self.next_opening = number.wrapping_add(1);
+        let key = self.interner.intern_dispatch(Dispatch::Opening(
+            self.callee.clone(),
+            number,
+            trait_id,
+        ));
+        self.load_word(table, X14);
+        self.b.call_item(key);
+        let frame = self.b.frame;
+        self.b.sub_const(SP, FP, frame);
+        let mut outer = Vec::new();
+        exits_of(inner, 0, &mut outer);
+        for depth in outer {
+            let idx = self.exits.len().wrapping_sub(1).wrapping_sub(depth as usize);
+            if let Some(&target) = self.exits.get(idx) {
+                self.b.load_imm(X9, (depth as u64).wrapping_add(1));
+                self.b.emit(cmp_reg(X0, X9));
+                self.b.b_cond(Cond::Eq, target);
+            }
+        }
     }
 
     #[partial]
@@ -2492,13 +2743,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.store_word(to, X0);
                 }
             }
-            Statement::ReadConstant(to, warg, _, idx) => {
-                if let GenericArg::Known(widx) = warg {
-                    let witness = self
-                        .env
-                        .lookup(widx)
-                        .map_err(|_| String::from("arm64: ReadConstant witness lookup failed"))?;
+            Statement::ReadConstant(to, warg, trait_id, idx) => {
+                let GenericArg::Known(widx) = warg else {
+                    return Err(String::from("arm64: ReadConstant from a table"));
+                };
+                let witness = self
+                    .env
+                    .lookup(widx)
+                    .map_err(|_| String::from("arm64: ReadConstant witness lookup failed"))?;
+                if crate::data::trait_of(self.types, witness) == Some(trait_id) {
                     self.emit_read_constant(to, witness, idx, 0)?;
+                } else {
+                    // As with a method, no run gets here.
+                    self.b.jump_item(rt_key(RT_OVERFLOW));
                 }
             }
             Statement::Exit(depth) => {
@@ -2519,6 +2776,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 self.b.emit(RET);
             }
             Statement::Label(n) => {
+                // The code that jumps to it is in another item.
+                if !self.callee.opened.is_empty() {
+                    return Err(String::from("arm64: a label in an opening"));
+                }
                 if let Some(&lbl) = self.resume_labels.get(n as usize) {
                     self.b.bind(lbl);
                 }
@@ -2537,55 +2798,106 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         Ok(())
     }
+
+    /// The body of an opening. It runs in its function's frame, which it makes larger, and ends with
+    /// 0 in X0, or with one more than the depth of the `Exit` that it stands for.
+    #[partial]
+    fn emit_opened(
+        &mut self,
+        body: &Body<'_>,
+        cur_depth: u64,
+        return_depth: u64,
+        levels: usize,
+        frame_total: u64,
+    ) -> Result<(), String> {
+        let ok_stack = self.b.new_label();
+        self.b.sub_const(X9, FP, frame_total.wrapping_add(16));
+        self.b.emit(cmp_reg(X9, LIMIT_REG));
+        self.b.b_cond(Cond::Hs, ok_stack);
+        self.b.jump_item(rt_key(RT_OVERFLOW));
+        self.b.bind(ok_stack);
+        self.b.sub_const(SP, FP, frame_total);
+        self.b.frame = frame_total;
+        self.b.store_at(Width::B64, LR, FP, neg_off(return_depth));
+
+        while self.exits.len() < levels {
+            let label = self.b.new_label();
+            self.exits.push(label);
+        }
+        self.emit_body(body, cur_depth)?;
+
+        let end = self.b.new_label();
+        self.b.emit(movz(X0, 0, 0));
+        self.b.b(end);
+        let mut outer = Vec::new();
+        exits_of(body, 0, &mut outer);
+        for depth in outer {
+            let idx = levels.wrapping_sub(1).wrapping_sub(depth as usize);
+            if let Some(&label) = self.exits.get(idx) {
+                self.b.bind(label);
+                self.b.load_imm(X0, (depth as u64).wrapping_add(1));
+                self.b.b(end);
+            }
+        }
+        self.b.bind(end);
+        self.b.load_at(Width::B64, LR, FP, neg_off(return_depth));
+        self.b.emit(RET);
+        Ok(())
+    }
 }
 
-/// Compile one monomorphized MIR `Function` at `generic_args` into an ARM64 `CodeBuf`.
+/// A function that can only overflow.
+fn overflowing(short_branches: bool, relocatable: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    b.relocatable = relocatable;
+    b.jump_item(rt_key(RT_OVERFLOW));
+    b
+}
+
+/// Compile one monomorphized MIR `Function` at `callee`'s arguments into an ARM64 `CodeBuf`, or the
+/// body of one of its openings.
 #[partial]
 pub fn compile_function(
     types: &mut Types<'_>,
     func: &Function<'_>,
-    generic_args: &[Concrete],
+    callee: &CalleeKey,
+    nesting: &mut Nesting,
     interner: &mut Interner,
     foreign_adapters: &HashSet<u64>,
     armv80_atomics: bool,
     short_branches: bool,
     relocatable: bool,
 ) -> Result<CodeBuf, String> {
-    let env = types
-        .instantiate(&func.generics, generic_args)
-        .map_err(|_| String::from("arm64: function instantiate failed"))?;
-    let result_ty = env
-        .resolve(func.result)
-        .map_err(|_| String::from("arm64: function result resolve failed"))?;
-    let result_layout = types
-        .layout(result_ty)
-        .map_err(|_| String::from("arm64: function result layout failed"))?;
-    let result_size = result_layout.size();
-    let result_is_word = is_word_type(types, result_ty);
-
-    // Lay out local homes starting at depth 64 below FP
-    let mut cursor: u64 = 64;
-    let mut homes: Vec<Home> = Vec::new();
-    let param_count = func.parameters.len();
-    for pty in func.parameters.clone() {
-        let c = env
-            .resolve(pty)
-            .map_err(|_| String::from("arm64: param resolve failed"))?;
-        let l = types
-            .layout(c)
-            .map_err(|_| String::from("arm64: param layout failed"))?;
-        let sz = l.size();
-        let al = l.align().max(8).min(16);
-        cursor = align_up(cursor.wrapping_add(sz.max(8)), al);
-        homes.push(Home {
-            depth: cursor,
-            size: sz,
-            align: al,
-            ty: c,
-            is_word: is_word_type(types, c),
-        });
+    if nesting.is_too_deep(types, callee) {
+        return Ok(overflowing(short_branches, relocatable));
     }
-    for vty in func.variables.clone() {
+    let compiled = compile_body(
+        types,
+        func,
+        callee,
+        interner,
+        foreign_adapters,
+        armv80_atomics,
+        short_branches,
+        relocatable,
+    );
+    match compiled {
+        Err(_) if is_never_finished(types, func, callee) => Ok(overflowing(short_branches, relocatable)),
+        compiled => compiled,
+    }
+}
+
+/// Adds the homes of these variables below `cursor`, and gives where they end.
+#[partial]
+fn add_homes(
+    types: &mut Types<'_>,
+    env: &Environment,
+    variables: &List<'_, Ty>,
+    mut cursor: u64,
+    homes: &mut Vec<Home>,
+) -> Result<u64, String> {
+    for vty in variables.clone() {
         let c = env
             .resolve(vty)
             .map_err(|_| String::from("arm64: local resolve failed"))?;
@@ -2603,13 +2915,64 @@ pub fn compile_function(
             is_word: is_word_type(types, c),
         });
     }
+    Ok(cursor)
+}
+
+#[partial]
+fn compile_body(
+    types: &mut Types<'_>,
+    func: &Function<'_>,
+    callee: &CalleeKey,
+    interner: &mut Interner,
+    foreign_adapters: &HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+    relocatable: bool,
+) -> Result<CodeBuf, String> {
+    let mut env = types
+        .instantiate(&func.generics, &callee.args)
+        .map_err(|_| String::from("arm64: function instantiate failed"))?;
+    let result_ty = env
+        .resolve(func.result)
+        .map_err(|_| String::from("arm64: function result resolve failed"))?;
+    let result_layout = types
+        .layout(result_ty)
+        .map_err(|_| String::from("arm64: function result layout failed"))?;
+    let result_size = result_layout.size();
+    let result_is_word = is_word_type(types, result_ty);
+
+    // Lay out local homes starting at depth 64 below FP
+    let mut cursor: u64 = 64;
+    let mut homes: Vec<Home> = Vec::new();
+    let param_count = func.parameters.len();
+    cursor = add_homes(types, &env, &func.parameters, cursor, &mut homes)?;
+    cursor = add_homes(types, &env, &func.variables, cursor, &mut homes)?;
 
     // Reserve 16-byte scratch slot right after homes
     cursor = align_up(cursor.wrapping_add(16), 16);
     let scratch_depth = cursor;
+
+    // The body of an opening has more terms and variables, and a word to return to.
+    let mut body = func.body.clone();
+    let mut levels: usize = 0;
+    let mut return_depth: u64 = 0;
+    for &(number, witness) in &callee.opened {
+        let mut left = number;
+        let Some(opening) = find_opening(types, &env, &body, cursor, levels, &mut left) else {
+            return Err(String::from("arm64: internal missing opening"));
+        };
+        env = open_environment(types, &env, witness, &opening.terms)?;
+        cursor = align_up(opening.depth.wrapping_add(16), 16);
+        return_depth = cursor;
+        cursor = add_homes(types, &env, &opening.variables, cursor, &mut homes)?;
+        cursor = align_up(cursor, 16);
+        levels = opening.levels;
+        body = opening.body;
+    }
+    let is_opened = !callee.opened.is_empty();
     let mut max_depth = cursor;
     let mut max_call_extra: u64 = 0;
-    measure_body(types, &env, &func.body, cursor, &mut max_depth, &mut max_call_extra);
+    measure_body(types, &env, &body, cursor, &mut max_depth, &mut max_call_extra);
 
     let frame_total = align_up(
         max_depth
@@ -2623,6 +2986,8 @@ pub fn compile_function(
         env,
         interner,
         foreign_adapters,
+        callee,
+        next_opening: 0,
         homes,
         result_ty,
         result_size,
@@ -2634,9 +2999,16 @@ pub fn compile_function(
         armv80_atomics,
     };
 
-    // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
     ctx.b.short_branches = short_branches;
     ctx.b.relocatable = relocatable;
+    if is_opened {
+        ctx.emit_opened(&body, cursor, return_depth, levels, frame_total)?;
+        ctx.b.simplify_copies();
+        ctx.b.resolve_labels();
+        return Ok(ctx.b);
+    }
+
+    // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
     let ok_stack = ctx.b.new_label();
     ctx.b.sub_const(X9, SP, frame_total.wrapping_add(16));
     ctx.b.emit(cmp_reg(X9, LIMIT_REG));
@@ -2703,8 +3075,11 @@ pub fn compile_function(
     }
 
     ctx.emit_body(&func.body, cursor)?;
-    let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
-    ctx.b.promote(entry, &ranges);
+    // An opening's body has its own code, which finds the locals in this frame.
+    if ctx.next_opening == 0 {
+        let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+        ctx.b.promote(entry, &ranges);
+    }
     ctx.b.simplify_copies();
     ctx.b.resolve_labels();
     Ok(ctx.b)

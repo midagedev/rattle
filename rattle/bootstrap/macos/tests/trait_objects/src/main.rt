@@ -1,0 +1,222 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Trait objects whose code depends on what they hide: upcasts and methods that take `Box<Self>`. The
+//! exit status is 42, or else the number of the check that failed.
+
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+trait Named {
+    fn name(&self) -> u32;
+}
+
+trait Shape: Named {
+    fn area(&self) -> u32;
+
+    fn grow(&mut self, by: u32);
+
+    /// Only code that knows the type can take it out of its box.
+    fn into_parts(self: Box<Self>) -> (u32, u64, u64);
+
+    /// Each call makes a deeper type, so there is no end to the types that the program may have.
+    fn wrap(self: Box<Self>) -> Box<dyn Shape>;
+}
+
+struct Square(u32);
+
+/// It is larger, and more aligned.
+#[repr(align(32))]
+struct Rect {
+    sides: [u64; 5],
+}
+
+struct Wrapped<T>(T);
+
+impl Named for Square {
+    fn name(&self) -> u32 {
+        1
+    }
+}
+
+impl Shape for Square {
+    fn area(&self) -> u32 {
+        self.0 * self.0
+    }
+
+    fn grow(&mut self, by: u32) {
+        self.0 += by;
+    }
+
+    fn into_parts(self: Box<Self>) -> (u32, u64, u64) {
+        (self.0, 1, 2)
+    }
+
+    fn wrap(self: Box<Self>) -> Box<dyn Shape> {
+        Box::new(Wrapped(*self))
+    }
+}
+
+impl Named for Rect {
+    fn name(&self) -> u32 {
+        2
+    }
+}
+
+impl Shape for Rect {
+    fn area(&self) -> u32 {
+        (self.sides[0] * self.sides[4]) as u32
+    }
+
+    fn grow(&mut self, by: u32) {
+        self.sides[4] += by as u64;
+    }
+
+    fn into_parts(self: Box<Self>) -> (u32, u64, u64) {
+        (2, self.sides[0], self.sides[4])
+    }
+
+    fn wrap(self: Box<Self>) -> Box<dyn Shape> {
+        Box::new(Wrapped(*self))
+    }
+}
+
+impl<T: Shape + 'static> Named for Wrapped<T> {
+    fn name(&self) -> u32 {
+        self.0.name() + 10
+    }
+}
+
+impl<T: Shape + 'static> Shape for Wrapped<T> {
+    fn area(&self) -> u32 {
+        self.0.area() + 1
+    }
+
+    fn grow(&mut self, by: u32) {
+        self.0.grow(by);
+    }
+
+    fn into_parts(self: Box<Self>) -> (u32, u64, u64) {
+        (self.name(), 3, 4)
+    }
+
+    fn wrap(self: Box<Self>) -> Box<dyn Shape> {
+        Box::new(Wrapped(*self))
+    }
+}
+
+fn shapes() -> Vec<Box<dyn Shape>> {
+    let mut all: Vec<Box<dyn Shape>> = Vec::new();
+    all.push(Box::new(Square(3)));
+    all.push(Box::new(Rect { sides: [4, 0, 0, 0, 5] }));
+    all
+}
+
+fn upcasts() -> bool {
+    let mut names = 0;
+    for shape in &shapes() {
+        let shape: &dyn Shape = &**shape;
+        let named: &dyn Named = shape;
+        names = names * 10 + named.name();
+    }
+
+    let mut square = Square(2);
+    let shape: &mut dyn Shape = &mut square;
+    shape.grow(3);
+    let named: &mut dyn Named = shape;
+    let boxed: Box<dyn Shape> = Box::new(Rect { sides: [1; 5] });
+    let boxed: Box<dyn Named> = boxed;
+    names == 12 && named.name() == 1 && square.area() == 25 && boxed.name() == 2
+}
+
+fn boxes() -> bool {
+    let mut total = 0;
+    for shape in shapes() {
+        let (first, second, third) = shape.into_parts();
+        total = total * 100 + first as u64 * 10 + second * third;
+    }
+    total == 3240
+}
+
+/// Leaves the code that knows the type in each way: to the loop's top, out of it, or for good.
+fn ways_out(limit: u32) -> (u32, u64, u64) {
+    let mut seen = 0;
+    let mut step = 0;
+    while step < 6 {
+        step += 1;
+        let shape: Box<dyn Shape> = if step % 2 == 0 {
+            Box::new(Square(step))
+        } else {
+            Box::new(Rect { sides: [step as u64; 5] })
+        };
+        let parts = shape.into_parts();
+        if parts.0 == 4 {
+            continue;
+        }
+        if step == limit {
+            return (seen, parts.1, parts.2);
+        }
+        if seen > 20 {
+            break;
+        }
+        seen += step;
+    }
+    (seen, 0, 0)
+}
+
+/// The second box is opened inside the code for the first.
+fn two(a: Box<dyn Shape>, b: Box<dyn Shape>) -> u64 {
+    let first = a.into_parts();
+    let second = b.into_parts();
+    first.1 * 1000 + first.2 * 100 + second.1 * 10 + second.2
+}
+
+fn pairs() -> bool {
+    let mut found = [0; 4];
+    for index in 0..4 {
+        let (mut left, mut right) = (shapes(), shapes());
+        found[index] = two(left.swap_remove(index / 2), right.swap_remove(index % 2));
+    }
+    found == [1212, 1245, 4512, 4545]
+}
+
+fn closures() -> bool {
+    let kept = String::from("kept");
+    let mut all: Vec<Box<dyn FnOnce(usize) -> usize>> = Vec::new();
+    all.push(Box::new(move |n| n + kept.len()));
+    all.push(Box::new(|n| n * 2));
+    let mut value = 5;
+    for step in all {
+        value = step(value);
+    }
+    value == 18
+}
+
+/// It has far fewer levels than the compiler makes types for.
+fn deeper() -> bool {
+    let mut shape: Box<dyn Shape> = Box::new(Square(3));
+    for _level in 0..black_box(7) {
+        shape = shape.wrap();
+    }
+    shape.grow(1);
+    let named: &dyn Named = &*shape;
+    named.name() == 71 && shape.area() == 23
+}
+
+fn main() -> u8 {
+    let checks: [fn() -> bool; 6] = [
+        upcasts,
+        boxes,
+        || ways_out(3) == (3, 3, 3) && ways_out(9) == (17, 0, 0),
+        pairs,
+        closures,
+        deeper,
+    ];
+    for (index, check) in checks.iter().enumerate() {
+        if !check() {
+            return index as u8 + 1;
+        }
+    }
+    42
+}
