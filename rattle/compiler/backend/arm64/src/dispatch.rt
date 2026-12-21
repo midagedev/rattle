@@ -3,9 +3,11 @@
 
 //! Jumps to code that depends on the witness behind a `dyn`.
 //!
-//! Every function is compiled for known types, but the body of a `WithWitness` knows the type that a
-//! `dyn` hides. It is compiled for every witness of the trait that the program has a table of, once
-//! the rest of the program is known.
+//! Every function is compiled for known types, and a `dyn`'s table has only what doesn't depend on
+//! its caller. So two things need all the witnesses that the program has tables of. One is the body
+//! of a `WithWitness`, which knows the hidden type. The other is a generic method, whose own
+//! arguments only the caller has. Each is compiled for every such witness of the trait, once the
+//! rest of the program is known.
 //!
 //! A table starts with its witness's number, and a dispatch is a jump into a list of branches. The
 //! table comes in `X14`, and only `X16` and `X17` change on the way.
@@ -15,7 +17,7 @@ use crate::buf::*;
 use crate::data::{CalleeKey, TABLE_HEAD};
 use crate::runtime::rt_key;
 use base::ItemId;
-use layout::Concrete;
+use layout::{Concrete, Types};
 
 /// The most items that a program may have. Two `dyn` methods that each make a deeper type double the
 /// types at each level, and few levels of that are too many.
@@ -35,22 +37,34 @@ pub enum Dispatch {
     /// The body of a `WithWitness` on this trait, by its number among the openings of the body
     /// around it.
     Opening(CalleeKey, u32, ItemId),
+    /// A trait's method, by its index there, and its own generic arguments.
+    Method(ItemId, u32, Vec<Concrete>),
 }
 
 impl Dispatch {
     pub fn trait_id(&self) -> ItemId {
         match self {
-            Dispatch::Opening(_, _, trait_id) => *trait_id,
+            Dispatch::Opening(_, _, trait_id) | Dispatch::Method(trait_id, _, _) => *trait_id,
         }
     }
 
-    /// Where this witness leads.
-    pub fn target(&self, witness: Concrete) -> CalleeKey {
+    /// Where this witness leads. `None` stands for a method whose generic arguments nest too deeply.
+    #[partial]
+    pub fn target(&self, types: &mut Types<'_>, witness: Concrete) -> Option<CalleeKey> {
         match self {
             Dispatch::Opening(around, number, _) => {
                 let mut callee = around.clone();
                 callee.opened.push((*number, witness));
-                callee
+                Some(callee)
+            }
+            Dispatch::Method(trait_id, index, more) => {
+                let (id, mut args) = types.method(witness, *trait_id, *index).ok()?;
+                args.extend_from_slice(more.as_slice());
+                Some(CalleeKey {
+                    id,
+                    args,
+                    opened: Vec::new(),
+                })
             }
         }
     }

@@ -703,6 +703,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(found)
     }
 
+    /// Calls what a table in `X14` leads to, once the arguments are in place.
+    fn generic_method(
+        &mut self,
+        trait_id: ItemId,
+        method_idx: u32,
+        extra_args: &List<'_, GenericArg>,
+    ) -> Result<Option<ItemKey>, String> {
+        let args = self.known_args(extra_args)?;
+        Ok(Some(self.interner.intern_dispatch(Dispatch::Method(trait_id, method_idx, args))))
+    }
+
     /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
     #[partial]
     fn resolve_callee(&mut self, fref: &FunctionRef<'_>) -> Result<Option<ItemKey>, String> {
@@ -750,6 +761,16 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             extra: 0,
                         };
                         Ok(Some(key))
+                    }
+                    GenericArg::FromTable(tab_op) if extra_args.len() != 0 => {
+                        self.load_word(tab_op, X14);
+                        self.generic_method(*trait_id, *method_idx, extra_args)
+                    }
+                    GenericArg::TablePart(tab_op, part_idx) if extra_args.len() != 0 => {
+                        self.load_word(tab_op, X14);
+                        let poff = (part_idx as i64).wrapping_mul(16).wrapping_add(8);
+                        self.b.load_at(Width::B64, X14, X14, poff);
+                        self.generic_method(*trait_id, *method_idx, extra_args)
                     }
                     GenericArg::FromTable(tab_op) => {
                         // Load descriptor ptr from `[table + 16 * method_idx]`, then code ptr from `[desc - 8]`!
@@ -825,6 +846,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         };
                         self.b.load_item_addr(X0, key, 8);
                         Ok(())
+                    }
+                    _ if extra_args.len() != 0 => {
+                        Err(String::from("arm64: pointer to a `dyn`'s generic method"))
                     }
                     GenericArg::FromTable(tab_op) => {
                         self.load_word(tab_op, X0);
@@ -2869,7 +2893,10 @@ pub fn compile_function(
     short_branches: bool,
     relocatable: bool,
 ) -> Result<CodeBuf, String> {
-    if nesting.is_too_deep(types, callee) {
+    // A table has a method's generic arguments only up to its own. Calls of a generic one go through
+    // a `Dispatch`, and never through the table.
+    let is_unused = callee.args.len() < func.generics.parameter_count as usize;
+    if is_unused || nesting.is_too_deep(types, callee) {
         return Ok(overflowing(short_branches, relocatable));
     }
     let compiled = compile_body(

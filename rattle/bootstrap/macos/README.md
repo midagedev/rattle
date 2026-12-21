@@ -182,6 +182,7 @@ python3 rattle/bootstrap/macos/build_rattle.py self-host build/stage1/bootstrap 
 ## Architecture Highlights
 
 * **Dedicated Registers**: `X0`–`X7` working/args, `X8` indirect return pointer, `X15` internal offset scratch, `X16` call/jump target, `X26` TLS delta (`TLS_REG`), `X27` Mach-O image load base (`BASE_REG`), `X28` stack limit (`LIMIT_REG`), `X29` frame pointer (`FP`), `X30` link register (`LR`). `X26`–`X29` are AAPCS64 callee-saved across `libSystem.B.dylib` and `libantt_facade.dylib` calls.
+* **Trait Objects ([`dispatch.rt`](../../compiler/backend/arm64/src/dispatch.rt))**: Code is compiled for known types only, so an upcast, a `Box<Self>` method or a generic method of a `dyn` jumps by the witness's number, which is in the word before its table, to code for that witness. The program is therefore compiled for every type that may be behind the `dyn`. Types that nest deeper than twice `--max-type-depth` get code that aborts, as an overflow does, and a program with more than 2¹⁹ functions, tables and other items is refused.
 * **Mach-O 16 KiB Apple Silicon Layout ([`compiler/backend/arm64/src/macho.rt`](../../compiler/backend/arm64/src/macho.rt))**:
   * `__PAGEZERO` (`4 GiB`)
   * `__TEXT`: Mach-O header (`LC_UUID`, `LC_BUILD_VERSION`, `LC_MAIN` 32 MiB stack, `LC_LOAD_DYLIB`s, `LC_DYLD_CHAINED_FIXUPS`, `LC_CODE_SIGNATURE`) + `Pointers` + `Rodata` + `Text`

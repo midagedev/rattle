@@ -1,8 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Trait objects whose code depends on what they hide: upcasts and methods that take `Box<Self>`. The
-//! exit status is 42, or else the number of the check that failed.
+//! Trait objects whose code depends on what they hide: upcasts, methods that take `Box<Self>`, and
+//! generic methods. The exit status is 42, or else the number of the check that failed.
 
 #![dialect(Rust)]
 
@@ -204,14 +204,78 @@ fn deeper() -> bool {
     named.name() == 71 && shape.area() == 23
 }
 
+trait Visitor {
+    fn visit(&mut self, value: u32);
+}
+
+/// A table can't have a generic method's code, since only the caller has its arguments.
+trait Tree {
+    fn walk<V: Visitor>(&self, visitor: &mut V) -> u32;
+
+    fn root(&self) -> u32;
+}
+
+struct Leaf(u32);
+
+struct Branch(Box<dyn Tree>, u32, Box<dyn Tree>);
+
+impl Tree for Leaf {
+    fn walk<V: Visitor>(&self, visitor: &mut V) -> u32 {
+        visitor.visit(self.0);
+        1
+    }
+
+    fn root(&self) -> u32 {
+        self.0
+    }
+}
+
+impl Tree for Branch {
+    fn walk<V: Visitor>(&self, visitor: &mut V) -> u32 {
+        let left = self.0.walk(visitor);
+        visitor.visit(self.1);
+        left + 1 + self.2.walk(visitor)
+    }
+
+    fn root(&self) -> u32 {
+        self.1
+    }
+}
+
+struct Sum(u32);
+
+struct Largest(u32, bool);
+
+impl Visitor for Sum {
+    fn visit(&mut self, value: u32) {
+        self.0 += value;
+    }
+}
+
+impl Visitor for Largest {
+    fn visit(&mut self, value: u32) {
+        self.0 = self.0.max(value);
+        self.1 = true;
+    }
+}
+
+fn generic_methods() -> bool {
+    let low = Branch(Box::new(Leaf(3)), 8, Box::new(Leaf(5)));
+    let tree: Box<dyn Tree> = Box::new(Branch(Box::new(low), 2, Box::new(Leaf(4))));
+    let (mut sum, mut largest) = (Sum(0), Largest(0, false));
+    let counts = (tree.walk(&mut sum), tree.walk(&mut largest));
+    counts == (5, 5) && sum.0 == 22 && largest.0 == 8 && largest.1 && tree.root() == 2
+}
+
 fn main() -> u8 {
-    let checks: [fn() -> bool; 6] = [
+    let checks: [fn() -> bool; 7] = [
         upcasts,
         boxes,
         || ways_out(3) == (3, 3, 3) && ways_out(9) == (17, 0, 0),
         pairs,
         closures,
         deeper,
+        generic_methods,
     ];
     for (index, check) in checks.iter().enumerate() {
         if !check() {

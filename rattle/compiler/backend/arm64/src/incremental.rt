@@ -277,12 +277,15 @@ impl CanonCallees {
 enum CanonDispatch {
     /// With the number of the callee around it.
     Opening(u32, u32, ItemId),
+    Method(ItemId, u32, Vec<u32>),
 }
 
 impl CanonDispatch {
     fn trait_id(&self) -> ItemId {
         match self {
-            CanonDispatch::Opening(_, _, trait_id) => *trait_id,
+            CanonDispatch::Opening(_, _, trait_id) | CanonDispatch::Method(trait_id, _, _) => {
+                *trait_id
+            }
         }
     }
 }
@@ -296,6 +299,8 @@ struct CanonDispatches {
     counts: HashMap<ItemId, u32>,
     /// Each such witness's trait and number.
     witnesses: HashMap<u32, (ItemId, u32)>,
+    /// Where generic methods lead, by the dispatch and the witness.
+    methods: HashMap<(u32, u32), Option<u32>>,
 }
 
 impl CanonDispatches {
@@ -305,6 +310,7 @@ impl CanonDispatches {
             items: Vec::new(),
             counts: HashMap::new(),
             witnesses: HashMap::new(),
+            methods: HashMap::new(),
         }
     }
 
@@ -313,6 +319,7 @@ impl CanonDispatches {
         self.items.clear();
         self.counts.clear();
         self.witnesses.clear();
+        self.methods.clear();
     }
 
     fn intern(&mut self, dispatch: CanonDispatch) -> u32 {
@@ -860,6 +867,11 @@ fn translate_item_key(
                 let around = canon_callee(callee, types, canon_types, c2canon);
                 CanonDispatch::Opening(canon_callees.intern_body(around), *number, *trait_id)
             }
+            Dispatch::Method(trait_id, index, args) => CanonDispatch::Method(
+                *trait_id,
+                *index,
+                canon_args(args.as_slice(), types, canon_types, c2canon),
+            ),
         };
         Ok(CanonTarget::Dispatch(canon_dispatches.intern(canon)))
     } else {
@@ -1055,8 +1067,12 @@ fn same_crossings(a: &[(u64, PackedDeclaration)], b: &[(u64, PackedDeclaration)]
 /// As in `lib.rt`, for this round's witnesses.
 #[partial]
 fn extend_dispatches(
+    types: &mut Types<'_>,
+    canon_types: &mut CanonTypes,
     canon_callees: &mut CanonCallees,
-    canon_dispatches: &CanonDispatches,
+    canon_dispatches: &mut CanonDispatches,
+    canon_to_c: &mut HashMap<u32, Concrete>,
+    c_to_canon: &mut HashMap<Concrete, u32>,
     witnesses: &HashMap<ItemId, Vec<u32>>,
     dispatches: &mut Vec<RoundDispatch>,
     work: &mut Worklist,
@@ -1078,7 +1094,31 @@ fn extend_dispatches(
                         return Err(String::from("arm64: missing callee around an opening"));
                     };
                     callee.opened.push((*number, witness));
-                    canon_callees.intern_body(callee)
+                    Some(canon_callees.intern_body(callee))
+                }
+                CanonDispatch::Method(trait_id, index, args) => {
+                    let known = canon_dispatches.methods.get(&(it.cdid, witness)).copied();
+                    match known {
+                        Some(target) => target,
+                        None => {
+                            let concrete =
+                                canon_types.to_concrete(witness, types, canon_to_c, c_to_canon)?;
+                            let method = types.method(concrete, *trait_id, *index).ok();
+                            let target = match method {
+                                Some((id, first)) => {
+                                    let mut cargs = Vec::with_capacity(first.len());
+                                    for a in first {
+                                        cargs.push(canon_types.from_concrete(types, a, c_to_canon));
+                                    }
+                                    cargs.extend_from_slice(args.as_slice());
+                                    Some(canon_callees.intern(id, cargs))
+                                }
+                                None => None,
+                            };
+                            canon_dispatches.methods.insert((it.cdid, witness), target);
+                            target
+                        }
+                    }
                 }
             };
             let number = match canon_dispatches.witnesses.get(&witness) {
@@ -1088,13 +1128,13 @@ fn extend_dispatches(
             while it.targets.len() <= number {
                 it.targets.push(None);
             }
-            if let Some(slot) = it.targets.get_mut(number) {
+            if let (Some(ccid), Some(slot)) = (target, it.targets.get_mut(number)) {
                 *slot = Some(ItemKey {
                     kind: KIND_FUNCTION,
-                    id: target as u64,
+                    id: ccid as u64,
                     extra: 0,
                 });
-                work.enqueue(CanonTarget::Function(target));
+                work.enqueue(CanonTarget::Function(ccid));
             }
         }
     }
@@ -1601,8 +1641,12 @@ impl Arm64Incremental {
         loop {
             if wi >= work.queue.len() {
                 let has_grown = extend_dispatches(
+                    &mut types,
+                    &mut self.canon_types,
                     &mut self.canon_callees,
-                    &self.canon_dispatches,
+                    &mut self.canon_dispatches,
+                    &mut canon_to_c,
+                    &mut c_to_canon,
                     &witnesses,
                     &mut dispatches,
                     &mut work,

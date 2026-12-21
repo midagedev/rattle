@@ -135,7 +135,7 @@ def check_casts(compiler, folder, args):
 
 
 def check_trait_objects(compiler, folder, args):
-    """Upcasts and `Box<Self>` methods of trait objects, with the real library."""
+    """Upcasts, `Box<Self>` and generic methods of trait objects, with the real library."""
     lib = TESTS.parents[2] / 'library'
     crates = {'core': '', 'os': ',core', 'global': ',core', 'access': ',core,os',
               'alloc': ',core,global', 'heap': ',core,os,access,alloc',

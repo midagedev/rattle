@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Automated correctness, error-recovery, and non-regression suite for ARM64 `--incremental`.
 
-Verifies across 12 consecutive rounds in a single `--incremental` session:
+Verifies across 16 consecutive rounds in a single `--incremental` session:
   0. Cold initial build
   1. Edit 1: Function body edit (changed arithmetic + return/exit code)
   2. Edit 2: New concrete + generic helper functions added & called
@@ -16,6 +16,10 @@ Verifies across 12 consecutive rounds in a single `--incremental` session:
   9. Callback 1: libc's `qsort` calls a new `extern "C" fn`
   10. Callback 2: Its body edited
   11. Callback 3: Another one, which a static holds
+  12. Trait objects 1: An upcast, a `Box<Self>` method and a generic one
+  13. Trait objects 2: Another type behind them
+  14. Trait objects 3: That type gone again, and a body edited
+  15. Trait objects 4: More of the code around an upcast
 
 Exercises BOTH:
   - Native Apple Silicon (`arm64-macos` with `build/rattle` + `codesign -v -v`)
@@ -343,6 +347,103 @@ fn main()""")
     .replace("from(19)", "from(20)")
 )
 
+SRC_V12_TRAIT_OBJECTS = """#![targets("x86_64-linux")]
+
+use std::process::ExitCode;
+
+trait Meter {
+    fn add(&mut self, value: u32);
+}
+
+#[derive(Drop)]
+struct Sum(u32);
+
+impl Meter for Sum {
+    fn add(&mut self, value: u32) {
+        self.0 += value;
+    }
+}
+
+trait Named {
+    fn name(&self) -> u32;
+}
+
+trait Shape: Named {
+    fn take(self: Box<Self>) -> u32;
+
+    fn walk<M: Meter>(&self, meter: &mut M);
+}
+
+#[derive(Drop)]
+struct Square(u32);
+
+impl Named for Square {
+    fn name(&self) -> u32 {
+        1
+    }
+}
+
+impl Shape for Square {
+    fn take(self: Box<Self>) -> u32 {
+        self.0
+    }
+
+    fn walk<M: Meter>(&self, meter: &mut M) {
+        meter.add(self.0);
+    }
+}
+
+fn shapes() -> Vec<Box<dyn Shape + Drop>> {
+    let mut all: Vec<Box<dyn Shape + Drop>> = Vec::new();
+    all.push(Box::new(Square(5)));
+    all
+}
+
+fn main() -> ExitCode {
+    let mut sum = Sum(0);
+    let mut names = 0;
+    let mut taken = 0;
+    for shape in shapes() {
+        shape.walk(&mut sum);
+        let boxed: Box<dyn Shape> = shape;
+        let named: &dyn Named = &*boxed;
+        names = names * 10 + named.name();
+        taken = taken * 10 + boxed.take();
+    }
+    println!("names={} taken={} sum={}", names, taken, sum.0);
+    ExitCode::from(21)
+}
+"""
+
+SRC_V13_ANOTHER_TYPE = SRC_V12_TRAIT_OBJECTS.replace("fn shapes()", """#[derive(Drop)]
+struct Line(u64, u32);
+
+impl Named for Line {
+    fn name(&self) -> u32 {
+        2
+    }
+}
+
+impl Shape for Line {
+    fn take(self: Box<Self>) -> u32 {
+        self.1
+    }
+
+    fn walk<M: Meter>(&self, meter: &mut M) {
+        meter.add(self.1 * 10);
+    }
+}
+
+fn shapes()""").replace("    all.push(", "    all.push(Box::new(Line(9, 7)));\n    all.push(").replace("from(21)", "from(22)")
+
+SRC_V14_ONE_TYPE = SRC_V12_TRAIT_OBJECTS.replace("        1\n", "        3\n").replace("from(21)", "from(23)")
+
+SRC_V15_MORE_AROUND = SRC_V13_ANOTHER_TYPE.replace("        shape.walk(&mut sum);\n", """        shape.walk(&mut sum);
+        if sum.0 > 70 {
+            break;
+        }
+""").replace("from(22)", "from(24)")
+
 SQLITE_V0 = """#![targets("x86_64-linux")]
 
 use std::ffi::{c_char, c_int, c_void};
@@ -463,7 +564,7 @@ def run_fresh_and_exec(
 
 
 def run_suite_local(rattle: Path, lib_dir: Path, target: str, std_cache: Path | None, jobs: int) -> None:
-    print(f"=== Running 12-round incremental correctness + error-recovery suite ({target}) ===", flush=True)
+    print(f"=== Running 16-round incremental correctness + error-recovery suite ({target}) ===", flush=True)
     with tempfile.TemporaryDirectory(prefix=f"rattle-arm64-inc-{target}-") as tmp:
         tmp_dir = Path(tmp)
         if std_cache is not None:
@@ -501,6 +602,10 @@ def run_suite_local(rattle: Path, lib_dir: Path, target: str, std_cache: Path | 
             ("R9-callback", SRC_V9_CALLBACK, True, 19, "sorted=-3 0 5 9\n"),
             ("R10-callback-edit", SRC_V10_CALLBACK_EDIT, True, 19, "sorted=9 5 0 -3\n"),
             ("R11-static-callback", SRC_V11_STATIC_CALLBACK, True, 20, "sorted=0 -3 5 9\n"),
+            ("R12-trait-objects", SRC_V12_TRAIT_OBJECTS, True, 21, "names=1 taken=5 sum=5\n"),
+            ("R13-another-type", SRC_V13_ANOTHER_TYPE, True, 22, "names=21 taken=75 sum=75\n"),
+            ("R14-one-type", SRC_V14_ONE_TYPE, True, 23, "names=3 taken=5 sum=5\n"),
+            ("R15-more-around", SRC_V15_MORE_AROUND, True, 24, "names=2 taken=7 sum=75\n"),
         ]
 
         for idx, (label, text, expect_ok, expect_rc, expect_out) in enumerate(rounds):

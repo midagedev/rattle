@@ -387,6 +387,7 @@ fn enqueue_runtime_from_relocs(interner: &mut Interner, enc: &EncodedData) {
 /// any, in which case the code for them comes next.
 #[partial]
 fn extend_dispatches(
+    types: &mut Types<'_>,
     interner: &mut Interner,
     witnesses: &HashMap<ItemId, Vec<Concrete>>,
     dispatches: &mut Vec<(ItemKey, Vec<Option<ItemKey>>)>,
@@ -401,11 +402,14 @@ fn extend_dispatches(
         };
         while let Some(&witness) = all.get(targets.len()) {
             has_grown = true;
-            targets.push(Some(ItemKey {
-                kind: KIND_FUNCTION,
-                id: interner.intern_body(dispatch.target(witness)),
-                extra: 0,
-            }));
+            targets.push(match dispatch.target(types, witness) {
+                Some(callee) => Some(ItemKey {
+                    kind: KIND_FUNCTION,
+                    id: interner.intern_body(callee),
+                    extra: 0,
+                }),
+                None => None,
+            });
         }
     }
     has_grown
@@ -800,7 +804,7 @@ fn emit_program(
     let mut wi: usize = 0;
     loop {
         if wi >= interner.worklist.len()
-            && !extend_dispatches(&mut interner, &witnesses, &mut dispatches)
+            && !extend_dispatches(&mut types, &mut interner, &witnesses, &mut dispatches)
         {
             break;
         }
