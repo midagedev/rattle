@@ -1,0 +1,7 @@
+error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
+ --> raw_lifetimes.rs:6:19
+  |
+6 | fn of_lifetimes<'r#self>(x: &'r#self u8) -> &'r#self u8 {
+  |                   ^
+
+found 1 error

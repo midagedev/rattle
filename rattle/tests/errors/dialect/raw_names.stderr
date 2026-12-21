@@ -5,33 +5,27 @@ error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
   |          ^
 
 error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
- --> raw_names.rs:8:10
-  |
-8 |     let r#crate = 2;
-  |          ^
-
-error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
- --> raw_names.rs:9:10
-  |
-9 |     let r#super = 3;
-  |          ^
-
-error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
-  --> raw_names.rs:10:10
-   |
-10 |     let r#Self = 4;
-   |          ^
-
-error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
   --> raw_names.rs:11:10
    |
-11 |     let r#_ = 5;
+11 |     let r#crate = 1;
    |          ^
 
 error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
-  --> raw_names.rs:14:19
+  --> raw_names.rs:15:10
    |
-14 | fn of_lifetimes<'r#self>(x: &'r#self u8) -> &'r#self u8 {
-   |                   ^
+15 |     let r#super = 1;
+   |          ^
 
-found 6 errors
+error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
+  --> raw_names.rs:19:10
+   |
+19 |     let r#Self = 1;
+   |          ^
+
+error: `r#` can't come before `_`, `crate`, `self`, `Self`, or `super`
+  --> raw_names.rs:23:10
+   |
+23 |     let r#_ = 1;
+   |          ^
+
+found 5 errors
