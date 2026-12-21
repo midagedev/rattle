@@ -17,7 +17,7 @@ Every ARM64 Mach-O binary emitted by `rattle` itself (`rattle build`, `rattle ve
 | ARM64 backend, at `--baseline` and `-O3`: code generation, runtime, Mach-O and ELF writers | No | Yes |
 | macOS system calls, mapped to `libSystem` | No | Yes |
 | Calls in `unproved` modules (for example `io_uring`, `execve`, `fcntl_setfl`) | No | Yes |
-| C libraries (`--crate-type cdylib` or `staticlib`) | The library's own contracts, assuming C callers meet them | Yes |
+| C libraries (`--crate-type cdylib` or `staticlib`) | The library's own contracts, if C passes valid values. An export can't have a `requires` | Yes |
 
 So a proved program built for ARM64 is only as trustworthy as the ARM64 backend, and that backend is tested, not proved. The tests are:
 
