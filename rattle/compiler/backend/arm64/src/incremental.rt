@@ -539,6 +539,8 @@ pub struct Arm64Incremental {
     locals: HashMap<u64, DeclEntry>,
     foreign_adapters: HashMap<u64, Crossing>,
     foreign_adapter_ids: HashSet<u64>,
+    /// The adapter that C calls for each `extern "C" fn`.
+    entry_adapters: HashMap<u64, u64>,
     canon_types: CanonTypes,
     canon_callees: CanonCallees,
     canon_syscalls: CanonSyscalls,
@@ -549,6 +551,9 @@ pub struct Arm64Incremental {
     syscall_cache: Vec<Option<CachedCode>>,
     adapter_cache: HashMap<(u64, u32), CachedCode>,
 }
+
+/// Stands in for the GOT slot in the cache key of an `extern "C" fn`'s adapter, which has none.
+const NO_GOT_SLOT: u32 = u32::MAX;
 
 const ZERO_PAGE: [u8; 4096] = [0u8; 4096];
 
@@ -606,16 +611,16 @@ fn ensure_opt_slot<T: Drop>(v: &mut Vec<Option<T>>, idx: usize) {
 }
 
 /// Convert a hand-written runtime `CodeBuf` (which references only `KIND_RUNTIME` and
-/// optionally `main_placeholder` -> `main_ccid`) into a `CachedCode`.
+/// optionally one function, `function_ccid`) into a `CachedCode`.
 #[partial]
-fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> CachedCode {
+fn encode_runtime_buf(buf: &CodeBuf, function_ccid: u32) -> CachedCode {
     let bytes = words_to_le_bytes(&buf.words);
     let mut fixups = Vec::with_capacity(buf.fixups.len());
     let mut i: usize = 0;
     while i < buf.fixups.len() {
         if let Some(fix) = buf.fixups.get(i).copied() {
             let target = if fix.target.kind == KIND_FUNCTION {
-                CanonTarget::Function(main_ccid)
+                CanonTarget::Function(function_ccid)
             } else {
                 CanonTarget::Runtime(fix.target.id)
             };
@@ -859,6 +864,11 @@ fn translate_encoded_data(
     })
 }
 
+/// Calls that cross between Rattle and C go through an adapter, in either direction.
+fn has_adapter(crossing: &Crossing) -> bool {
+    matches!(crossing.role(), Role::Import | Role::ShimImport | Role::Entry)
+}
+
 /// Compare two `crossing_pds` lists (ignoring order) for exact equality.
 #[partial]
 fn same_crossings(a: &[(u64, PackedDeclaration)], b: &[(u64, PackedDeclaration)]) -> bool {
@@ -905,6 +915,7 @@ impl Arm64Incremental {
             locals: HashMap::new(),
             foreign_adapters: HashMap::new(),
             foreign_adapter_ids: HashSet::new(),
+            entry_adapters: HashMap::new(),
             canon_types: CanonTypes::new(),
             canon_callees: CanonCallees::new(),
             canon_syscalls: CanonSyscalls::new(),
@@ -981,7 +992,7 @@ impl Arm64Incremental {
                     Declaration::Static(st) => {
                         new_static_ids.push(id_bits);
                         if let Some(crossing) = extract_crossing(d.id(), st) {
-                            if matches!(crossing.role(), Role::Import | Role::ShimImport) {
+                            if has_adapter(&crossing) {
                                 let adapter = foreign::adapter_name(crossing.name().as_str());
                                 let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
                                 new_crossings.push((adapter_bits, d.item().clone()));
@@ -1120,6 +1131,7 @@ impl Arm64Incremental {
         self.locals.clear();
         self.foreign_adapters.clear();
         self.foreign_adapter_ids.clear();
+        self.entry_adapters.clear();
         self.clear_structural_caches();
 
         let mut idx: usize = 0;
@@ -1163,11 +1175,15 @@ impl Arm64Incremental {
                                 },
                             );
                             if let Some(crossing) = extract_crossing(d.id(), st) {
-                                if matches!(crossing.role(), Role::Import | Role::ShimImport) {
+                                if has_adapter(&crossing) {
                                     let adapter = foreign::adapter_name(crossing.name().as_str());
                                     let adapter_bits =
                                         object::foreign_id(adapter.as_str()).to_bits();
                                     crossing_pds.push((adapter_bits, d.item().clone()));
+                                    if matches!(crossing.role(), Role::Entry) {
+                                        self.entry_adapters
+                                            .insert(crossing.function().to_bits(), adapter_bits);
+                                    }
                                     self.foreign_adapter_ids.insert(adapter_bits);
                                     self.foreign_adapters.insert(adapter_bits, crossing);
                                 }
@@ -1221,15 +1237,20 @@ impl Arm64Incremental {
     fn rebuild_crossings(&mut self) {
         self.foreign_adapters.clear();
         self.foreign_adapter_ids.clear();
+        self.entry_adapters.clear();
         let mut i: usize = 0;
         while i < self.crates.len() {
             if let Some(snap) = self.crates.get(i) {
                 for d in snap.unit.declarations() {
                     if let Declaration::Static(st) = d.item().get() {
                         if let Some(crossing) = extract_crossing(d.id(), &st) {
-                            if matches!(crossing.role(), Role::Import | Role::ShimImport) {
+                            if has_adapter(&crossing) {
                                 let adapter = foreign::adapter_name(crossing.name().as_str());
                                 let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
+                                if matches!(crossing.role(), Role::Entry) {
+                                    self.entry_adapters
+                                        .insert(crossing.function().to_bits(), adapter_bits);
+                                }
                                 self.foreign_adapter_ids.insert(adapter_bits);
                                 self.foreign_adapters.insert(adapter_bits, crossing);
                             }
@@ -1355,6 +1376,8 @@ impl Arm64Incremental {
         let mut data_items: Vec<(CanonTarget, DataSource)> = Vec::new();
         let mut bss_items: Vec<(CanonTarget, u64, u64)> = Vec::new();
         let mut local_items: Vec<(CanonTarget, u64, u64)> = Vec::new();
+        // `extern "C" fn` pointers: the constant that holds each one, and the adapter that C calls.
+        let mut entry_redirects: Vec<(CanonTarget, CanonTarget)> = Vec::new();
         let mut linux_start_idx: Option<usize> = None;
         let mut linux_spawn_idx: Option<usize> = None;
 
@@ -1552,6 +1575,19 @@ impl Arm64Incremental {
                         }
                     }
                     if let Some(cached) = self.static_cache.get(&sid_bits) {
+                        // Only the constant of an `extern "C" fn` pointer has one plain pointer to
+                        // such a function. See `redirect` in `adapters/src/pointers.rt`.
+                        if cached.data.relocs.len() == 1
+                            && let Some(r) = cached.data.relocs.get(0)
+                            && let CanonTarget::Descriptor(ccid) = r.target
+                            && let Some(callee) = self.canon_callees.items.get(ccid as usize)
+                            && let Some(&adapter) = self.entry_adapters.get(&callee.id.to_bits())
+                        {
+                            let adapter = CanonTarget::ForeignAdapter(adapter);
+                            work.enqueue(adapter);
+                            entry_redirects.push((target, adapter));
+                            continue;
+                        }
                         let mut ri: usize = 0;
                         while ri < cached.data.relocs.len() {
                             if let Some(r) = cached.data.relocs.get(ri) {
@@ -1698,6 +1734,10 @@ impl Arm64Incremental {
                         let eidx = ephemeral_code.len();
                         ephemeral_code.push(encode_plain_stub(&buf));
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_LIB_INIT {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&runtime::emit_lib_init(is_linux, false)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_SETTINGS {
                         bss_items.push((target, 4208, 16));
                     } else if rt_id == RT_IGNORE_ACTION {
@@ -1727,6 +1767,32 @@ impl Arm64Incremental {
                     let Some(crossing) = self.foreign_adapters.get(&adapter_bits) else {
                         return Err(String::from("arm64: internal missing foreign crossing"));
                     };
+                    if matches!(crossing.role(), Role::Entry) {
+                        let function = crossing.function();
+                        if !self.funcs.contains_key(&function.to_bits()) {
+                            return Err(format!(
+                                "error: callback function `{}` has no MIR body",
+                                crossing.name().as_str()
+                            ));
+                        }
+                        let ccid = self.canon_callees.intern(function, Vec::new());
+                        let cache_key = (adapter_bits, NO_GOT_SLOT);
+                        if !self.adapter_cache.contains_key(&cache_key) {
+                            let buf = runtime::emit_export_trampoline(
+                                crossing,
+                                dummy_main_key,
+                                &mut types,
+                                is_linux,
+                                short_branches,
+                                false,
+                            )?;
+                            self.adapter_cache.insert(cache_key, encode_runtime_buf(&buf, ccid));
+                        }
+                        work.enqueue(CanonTarget::Function(ccid));
+                        work.enqueue(CanonTarget::Runtime(RT_LIB_INIT));
+                        code_items.push((target, CodeSource::CachedAdapter(adapter_bits, NO_GOT_SLOT)));
+                        continue;
+                    }
                     let Some(sym) = crossing.symbol() else {
                         return Err(format!(
                             "arm64: foreign function `{}` has no symbol",
@@ -2017,6 +2083,17 @@ impl Arm64Incremental {
             i = i.wrapping_add(1);
         }
 
+        i = 0;
+        while i < entry_redirects.len() {
+            if let Some(&(constant, adapter)) = entry_redirects.get(i) {
+                let Some(off) = offsets.get(adapter) else {
+                    return Err(String::from("arm64: unresolved callback adapter"));
+                };
+                offsets.insert(constant, off);
+            }
+            i = i.wrapping_add(1);
+        }
+
         let entry_offset = offsets
             .get(CanonTarget::Runtime(RT_START))
             .unwrap_or(layout.text_start);
@@ -2026,6 +2103,9 @@ impl Arm64Incremental {
         offsets.insert(CanonTarget::Runtime(MARKER_LOCALS_START), layout.locals_start);
         offsets.insert(CanonTarget::Runtime(MARKER_LOCALS_SIZE), locals_size);
         offsets.insert(CanonTarget::Runtime(MARKER_START_OFF), entry_offset);
+        if let Some(off) = offsets.get(CanonTarget::Runtime(RT_LIB_INIT)) {
+            offsets.insert(CanonTarget::Runtime(MARKER_LIB_INIT_OFF), off);
+        }
 
         // 7. Copy pre-encoded `.text` chunks and patch link-time fixups in place
         let mut text_bytes: Vec<u8> = Vec::with_capacity(text_size as usize);
